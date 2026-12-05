@@ -325,7 +325,7 @@ load_dotenv()
 #                 headers={
 #                     "Accept": "application/json, text/plain, */*",
 #                     "Content-Type": "application/json;charset=UTF-8",
-#                     "caching-key": "sfksmdmdg0aadsf224533130",
+#                     "caching-key": "[REDACTED]",
 #                 },
 #                 json={
 #                     "isPublic": True,
@@ -390,7 +390,7 @@ load_dotenv()
 #             "Origin": "https://newsfilter.io",
 #             "Referer": "https://newsfilter.io/",
 #             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-#             "caching-key": "sfksmdmdg0aadsf224533130"
+#             "caching-key": "[REDACTED]"
 #         }
 #
 #     def get_status(self) -> Dict[str, Any]:
