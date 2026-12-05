@@ -124,107 +124,166 @@ class SuperFastNewsService:
             print(f"❌ Error in get_symbol_news: {e}")
             return [{"msg": f"Error: {str(e)}"}]
     
+    # ========================================================================
+    # 2026-12-05 改動說明（舊版 _fetch_from_api 已停用，原文完整保留喺下面）
+    # ------------------------------------------------------------------------
+    # 點解要改：
+    #   舊版用 POST https://api.newsfilter.io/actions type="filterArticles"，
+    #   認證靠 Auth0 登入後攞到嘅 accessToken (JWT) + 寫死嘅 caching-key。
+    #   2026-12-05 實測上游已經唔再接受呢個 credential：
+    #     POST https://api.newsfilter.io/public/actions type="getTokens"
+    #       → HTTP 403 {"error":"invalid API key"}
+    #   即係話 Auth0 登入成功都攞唔到 accessToken，所以舊版 100% 失敗
+    #   （2026-12-05 統計：48 小時內 1112 條 "NewsFilter Fail"）。
+    #
+    # 改成咗咩：
+    #   改成用 newsfilter.io 網頁登入攞 session cookie，再爬
+    #     https://newsfilter.io/search?query=symbols:"<SYM>"
+    #   由 Next.js RSC payload 抽 articles。
+    #   實作：app/services/newsfilter_scraper.py
+    #   認證：app/services/newsfilter_auth.py（NewsFilterAuth.scrape_articles）
+    #
+    # 相容性：
+    #   新 scraper 回傳嘅欄位同舊 API 一樣
+    #   （title / description / url / publishedAt / source{name} / symbols），
+    #   所以 _convert_to_legacy_format、_process_articles、寫 cache.db、
+    #   寫 MongoDB 全部唔使改。
+    #
+    # 日後回遷方法：
+    #   如果 NewsFilter 官方重新接受 caching-key / getTokens 回復 200，
+    #   解除下面「2026-12-05 停用區塊」嘅註解，再將本 method 換返舊版，
+    #   並喺 newsfilter_auth.py 解除舊 Auth0 class 嘅註解即可。
+    # ========================================================================
+
+#     async def _fetch_from_api(self, symbol: str, limit: int) -> List[Dict[str, Any]]:
+#         """从NewsFilter API获取新闻 (异步非阻塞版本)"""
+#
+#         # 将阻塞的requests调用放入线程池执行
+#         import asyncio
+#         loop = asyncio.get_running_loop()
+#
+#         def _sync_request():
+#             """在线程中执行的同步请求逻辑"""
+#             headers = self.auth.get_auth_headers()
+#             if not headers:
+#                 print(f"❌ Auth failed for {symbol}, no valid token")
+#                 return [{"msg": "NewsFilter Fail"}]
+#
+#             # 使用更广泛的查询字符串，匹配标题、描述或代码
+#             search_query = f'title:"{symbol}" OR description:"{symbol}" OR symbols:"{symbol}"'
+#
+#             payload = {
+#                 "type": "filterArticles",
+#                 "isPublic": False,
+#                 "queryString": search_query,
+#                 "from": 0,
+#                 "size": 50  # 恢复固定50个，如用户提供的示例
+#             }
+#
+#             try:
+#                 # Rate limiting
+#                 time.sleep(0.5)  # 500ms延迟避免429错误
+#
+#                 print(f"DEBUG: Payload for {symbol}: {json.dumps(payload)}")
+#                 # print(f"DEBUG: Headers: {str(headers)[:50]}...")
+#
+#                 response = requests.post(
+#                     self.api_url,
+#                     headers=headers,
+#                     json=payload,
+#                     timeout=self.request_timeout
+#                 )
+#
+#                 if response.status_code == 200:
+#                     data = response.json()
+#                     # print(f"DEBUG: Response data keys: {data.keys()}")
+#                     articles = data.get("articles", [])
+#
+#                     if articles:
+#                         print(f"✅ API returned {len(articles)} articles for {symbol}")
+#                         # 截取用户需要的数量
+#                         return articles[:limit] if limit < len(articles) else articles
+#                     else:
+#                         print(f"📭 API returned no articles for {symbol}")
+#                         # 尝试降级查询：仅查询symbol
+#                         if 'OR' in search_query:
+#                             print(f"⚠️ Retrying with simple symbol query for {symbol}...")
+#                             time.sleep(1)
+#                             simple_payload = payload.copy()
+#                             simple_payload['queryString'] = symbol
+#                             retry_response = requests.post(
+#                                 self.api_url,
+#                                 headers=headers,
+#                                 json=simple_payload,
+#                                 timeout=self.request_timeout
+#                             )
+#                             if retry_response.status_code == 200:
+#                                 retry_data = retry_response.json()
+#                                 return retry_data.get("articles", [])
+#                         return []
+#
+#                 elif response.status_code == 429:
+#                     print("⏳ Rate limited by API")
+#                     return []
+#
+#                 elif response.status_code == 401:
+#                     print("🔑 Token rejected (401), attempting re-login...")
+#                     new_token = self.auth._login_and_get_token()
+#                     if new_token:
+#                         # 重新組建 headers 並重試一次
+#                         new_headers = self.auth.get_auth_headers()
+#                         if new_headers:
+#                             retry_response = requests.post(
+#                                 self.api_url,
+#                                 headers=new_headers,
+#                                 json=payload,
+#                                 timeout=self.request_timeout
+#                             )
+#                             if retry_response.status_code == 200:
+#                                 return retry_response.json().get("articles", [])
+#                     print("❌ Re-login failed after 401, marking auth as failed")
+#                     self.auth._set_login_failure()
+#                     return [{"msg": "NewsFilter Fail"}]
+#                 else:
+#                     print(f"❌ API error: {response.status_code} - {response.text}")
+#                     return []
+#
+#             except Exception as e:
+#                 print(f"❌ API request exception: {e}")
+#                 import traceback
+#                 print(traceback.format_exc())
+#                 return []
+#
+#         # 使用run_in_executor执行同步函数
+#         return await loop.run_in_executor(None, _sync_request)
     async def _fetch_from_api(self, symbol: str, limit: int) -> List[Dict[str, Any]]:
-        """从NewsFilter API获取新闻 (异步非阻塞版本)"""
-        
-        # 将阻塞的requests调用放入线程池执行
+        """
+        2026-12-05：從 NewsFilter 網頁爬蟲取得新聞（唔用 API key）。
+
+        舊版（API + JWT + caching-key）已經停用，原文保留喺本 method 上方。
+        """
         import asyncio
         loop = asyncio.get_running_loop()
-        
-        def _sync_request():
-            """在线程中执行的同步请求逻辑"""
-            headers = self.auth.get_auth_headers()
-            if not headers:
-                print(f"❌ Auth failed for {symbol}, no valid token")
-                return [{"msg": "NewsFilter Fail"}]
-            
-            # 使用更广泛的查询字符串，匹配标题、描述或代码
-            search_query = f'title:"{symbol}" OR description:"{symbol}" OR symbols:"{symbol}"'
-            
-            payload = {
-                "type": "filterArticles",
-                "isPublic": False,
-                "queryString": search_query,
-                "from": 0,
-                "size": 50  # 恢复固定50个，如用户提供的示例
-            }
-            
+
+        def _sync_scrape():
+            # 阻塞的爬蟲呼叫放入執行緒池，避免卡住 event loop
             try:
-                # Rate limiting
-                time.sleep(0.5)  # 500ms延迟避免429错误
-                
-                print(f"DEBUG: Payload for {symbol}: {json.dumps(payload)}")
-                # print(f"DEBUG: Headers: {str(headers)[:50]}...")
-                
-                response = requests.post(
-                    self.api_url,
-                    headers=headers,
-                    json=payload,
-                    timeout=self.request_timeout
-                )
-                
-                if response.status_code == 200:
-                    data = response.json()
-                    # print(f"DEBUG: Response data keys: {data.keys()}")
-                    articles = data.get("articles", [])
-                    
-                    if articles:
-                        print(f"✅ API returned {len(articles)} articles for {symbol}")
-                        # 截取用户需要的数量
-                        return articles[:limit] if limit < len(articles) else articles
-                    else:
-                        print(f"📭 API returned no articles for {symbol}")
-                        # 尝试降级查询：仅查询symbol
-                        if 'OR' in search_query:
-                            print(f"⚠️ Retrying with simple symbol query for {symbol}...")
-                            time.sleep(1)
-                            simple_payload = payload.copy()
-                            simple_payload['queryString'] = symbol
-                            retry_response = requests.post(
-                                self.api_url,
-                                headers=headers,
-                                json=simple_payload,
-                                timeout=self.request_timeout
-                            )
-                            if retry_response.status_code == 200:
-                                retry_data = retry_response.json()
-                                return retry_data.get("articles", [])
-                        return []
-                        
-                elif response.status_code == 429:
-                    print("⏳ Rate limited by API")
-                    return []
-                    
-                elif response.status_code == 401:
-                    print("🔑 Token rejected (401), attempting re-login...")
-                    new_token = self.auth._login_and_get_token()
-                    if new_token:
-                        # 重新組建 headers 並重試一次
-                        new_headers = self.auth.get_auth_headers()
-                        if new_headers:
-                            retry_response = requests.post(
-                                self.api_url,
-                                headers=new_headers,
-                                json=payload,
-                                timeout=self.request_timeout
-                            )
-                            if retry_response.status_code == 200:
-                                return retry_response.json().get("articles", [])
-                    print("❌ Re-login failed after 401, marking auth as failed")
-                    self.auth._set_login_failure()
-                    return [{"msg": "NewsFilter Fail"}]
-                else:
-                    print(f"❌ API error: {response.status_code} - {response.text}")
-                    return []
-                    
+                articles = self.auth.scrape_articles(symbol, limit=limit)
             except Exception as e:
-                print(f"❌ API request exception: {e}")
+                print(f"❌ Scrape exception for {symbol}: {e}")
                 import traceback
                 print(traceback.format_exc())
                 return []
 
-        # 使用run_in_executor执行同步函数
-        return await loop.run_in_executor(None, _sync_request)
+            if not articles:
+                print(f"📭 No articles scraped for {symbol}")
+                return []
+
+            print(f"✅ Scraped {len(articles)} articles for {symbol}")
+            return articles[:limit] if limit < len(articles) else articles
+
+        return await loop.run_in_executor(None, _sync_scrape)
+
     
     async def _process_articles(self, articles: List[Dict[str, Any]], symbol: str) -> List[Dict[str, Any]]:
         """
