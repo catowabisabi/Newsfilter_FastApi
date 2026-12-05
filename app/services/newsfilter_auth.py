@@ -440,6 +440,11 @@ class NewsFilterAuth:
 
         # 2026-12-05：網頁爬蟲（登入 + 抓 search 頁）
         self.scraper = NewsFilterScraper()
+        # 2026-12-05 第二輪：將 SQLiteCacheManager 注入 scraper，
+        # 令 403/429 冷卻狀態可以寫入 system_status，跨 container 重啟保留。
+        self.scraper.cache_manager = self.cache_manager
+        # 2026-12-05 第二輪：讀返上次殘留嘅冷卻狀態
+        self.scraper.load_persisted_cooldown()
 
         print("🔐 NewsFilter Auth Manager initialized (2026-12-05 web-scraper mode)")
 
@@ -498,6 +503,11 @@ class NewsFilterAuth:
         回傳格式同舊 API 一樣（title / description / url / publishedAt /
         source / symbols），所以下游翻譯、寫 cache、寫 MongoDB 唔使改。
         失敗回傳 []。
+
+        2026-12-05 第二輪：區分「冷卻」同「登入失敗」。
+            - 冷卻（403 / 429 / rate limit）唔應該觸發 30 分鐘登入冷卻，
+              因為帳戶密碼係啱嘅，只係上游叫我哋慢啲。
+            - 只有真正嘅登入／認證失敗先走 30 分鐘冷卻。
         """
         if self._check_login_failure_status():
             print(
@@ -514,6 +524,15 @@ class NewsFilterAuth:
             return []
 
         if self.scraper.last_error:
+            # 2026-12-05 第二輪：先睇錯誤分類
+            kind = getattr(self.scraper, "last_error_kind", "")
+            if kind in ("cooldown", "rate_limited", "forbidden"):
+                # 冷卻狀態：scraper 自己已經記低，唔好觸發 30 分鐘登入冷卻
+                print(
+                    f"⛔ NewsFilter scrape skipped for {symbol} "
+                    f"(kind={kind}): {self.scraper.last_error}"
+                )
+                return []
             # 有明確錯誤（登入失敗 / HTTP 錯誤 / 解析失敗）
             self._set_login_failure()
             return []

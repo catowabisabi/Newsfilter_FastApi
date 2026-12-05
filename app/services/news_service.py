@@ -506,10 +506,21 @@ class SuperFastNewsService:
         except Exception:
             return 0  # 異常 → 過濾掉
     
-    def cleanup_cache(self):
-        """清理緩存和舊數據"""
+    def cleanup_cache(self, include_sqlite: bool = True):
+        """
+        清理緩存和舊數據
+
+        2026-12-05：原本呢個 method 喺 shutdown hook 會無條件叫
+        `sqlite_cache.cleanup_old_cache()`，而嗰個 method 寫死 `-1 hour`，
+        即係 container 一重啟／recreate 就清走全部有效 cache（實測 845→0）。
+        而家 `cleanup_old_cache()` 用保留期（預設 24 小時），
+        所以 shutdown 唔會再清走啱啱捉到嘅新聞。
+
+        `include_sqlite=False` 可以完全唔掂 SQLite cache。
+        """
         print("🧹 Cleaning up cache...")
-        self.sqlite_cache.cleanup_old_cache()
+        if include_sqlite:
+            self.sqlite_cache.cleanup_old_cache()
         if self.mongodb:
             self.mongodb.cleanup_old_articles(days=30)
         

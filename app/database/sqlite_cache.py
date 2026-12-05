@@ -1,6 +1,28 @@
 """
 SQLite缓存数据库管理器
 保留1小时内的新闻数据，管理JWT token
+
+2026-12-05：修正 cache TTL 硬編碼 + shutdown 全表清理
+---------------------------------------------------
+點解要改：
+    1. `get_news_cache()` 同 `cleanup_old_cache()` 都寫死 `-1 hour` / `-1 day`，
+       `env.example` 嘅 `CACHE_HOURS` / `RETENTION_DAYS` 從來冇被程式讀取過，
+       改咗 env 都冇效果。
+    2. `newsfilter_api_pro.py` 嘅 FastAPI lifespan shutdown hook 會叫
+       `news_service.cleanup_cache()` → `cleanup_old_cache()`，
+       而 `cleanup_old_cache()` 係 `DELETE FROM news_cache WHERE created_at < -1 hour`，
+       即係 container 一重啟／recreate 就把全部有效 cache 清走
+       （2026-12-05 實測：845 rows → 0）。
+
+改成咩：
+    - 讀取 TTL 用 `CACHE_TTL_HOURS`（fallback `CACHE_HOURS`，預設 1 小時）。
+      即係 cache 幾耐之內算「新鮮」，直接由 env 控制。
+    - 保留期用 `CACHE_RETENTION_HOURS`（fallback `RETENTION_DAYS` × 24，
+      預設 24 小時）。只有超過保留期嘅 row 先會被刪。
+    - `cleanup_old_cache(hours=None)` 支援傳入參數，方便日後定期 job 用。
+    - shutdown 唔再會清走 1 小時內嘅有效 cache（因為保留期 > 讀取 TTL）。
+
+日後回遷方法：把兩個 env 變數都 set 做 1 嘅話，行為就會同原本一致。
 """
 
 import sqlite3
@@ -11,11 +33,30 @@ from typing import List, Dict, Any, Optional
 import os
 
 
+def _env_int(name: str, default: int) -> int:
+    """2026-12-05：讀 int 類 env 變數，讀唔到就用 default"""
+    try:
+        raw = os.getenv(name)
+        if raw is None or not str(raw).strip():
+            return default
+        return int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
 class SQLiteCacheManager:
     """SQLite缓存管理器 - 用于临时数据和JWT存储"""
-    
+
     def __init__(self, db_path: str = "cache.db"):
         self.db_path = db_path
+        # 2026-12-05：讀取 TTL（幾耐之內算新鮮）
+        self.cache_ttl_hours = _env_int(
+            "CACHE_TTL_HOURS", _env_int("CACHE_HOURS", 1)
+        )
+        # 2026-12-05：保留期（超過咗先刪），預設 24 小時
+        self.cache_retention_hours = _env_int(
+            "CACHE_RETENTION_HOURS", _env_int("RETENTION_DAYS", 1) * 24
+        )
         self.init_database()
     
     def init_database(self):
@@ -155,9 +196,10 @@ class SQLiteCacheManager:
         cursor = conn.cursor()
         
         try:
-            cursor.execute("""
+            # 2026-12-05：TTL 由 env 控制（原本硬編碼 -1 hour）
+            cursor.execute(f"""
                 SELECT raw_data FROM news_cache 
-                WHERE symbol = ? AND created_at > datetime('now', '-1 hour')
+                WHERE symbol = ? AND created_at > datetime('now', '-{int(self.cache_ttl_hours)} hour')
                 ORDER BY created_at DESC 
                 LIMIT ?
             """, (symbol.upper(), limit))
@@ -182,34 +224,42 @@ class SQLiteCacheManager:
             print(f"❌ Error retrieving cached articles: {e}")
             return []
     
-    def cleanup_old_cache(self):
-        """清理旧缓存数据"""
+    def cleanup_old_cache(self, hours: Optional[int] = None):
+        """
+        清理旧缓存数据
+
+        2026-12-05：原本呢個 method 係 `DELETE FROM news_cache WHERE created_at < -1 hour`，
+        而 shutdown hook 會叫佢 → container 一重啟就清走全部有效 cache（845→0）。
+        而家改為用保留期 `CACHE_RETENTION_HOURS`（預設 24 小時），
+        只有真正過期嘅 row 先會被刪。
+
+        `hours` 參數可以覆寫保留期，方便日後加定期清理 job。
+        """
+        retention = int(hours) if hours is not None else int(self.cache_retention_hours)
+        if retention <= 0:
+            print("⏭️ Skip cache cleanup: retention <= 0")
+            return 0
+
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         
-        # 删除1小时前的新闻缓存
-        cursor.execute("""
+        # 2026-12-05：刪除超過保留期嘅 cache
+        cursor.execute(f"""
             DELETE FROM news_cache 
-            WHERE created_at < datetime('now', '-1 hour')
+            WHERE created_at < datetime('now', '-{retention} hour')
         """)
         
         deleted_news = cursor.rowcount
-        
-        # 但是保留昨天有相同ticker的新闻
-        cursor.execute("""
-            DELETE FROM news_cache 
-            WHERE created_at < datetime('now', '-1 day')
-            AND symbol IN (
-                SELECT DISTINCT symbol FROM news_cache 
-                WHERE created_at > datetime('now', '-1 day')
-            )
-        """)
         
         conn.commit()
         conn.close()
         
         if deleted_news > 0:
-            print(f"🗑️ Cleaned up {deleted_news} old cached articles")
+            print(
+                f"🗑️ Cleaned up {deleted_news} cached articles "
+                f"older than {retention}h"
+            )
+        return deleted_news
     
     def save_jwt_token(self, access_token: str, refresh_token: str = None, expires_in: int = 86400):
         """保存JWT token"""

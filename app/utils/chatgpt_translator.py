@@ -1,5 +1,27 @@
 """
 ChatGPT翻譯器 - 使用OpenAI API進行翻譯和分析
+
+2026-12-05：新增明確開關 `NEWSFILTER_TRANSLATE_ENABLED`（預設關閉）
+--------------------------------------------------------------------
+點解要改：
+    原本 `self.enabled = bool(self.api_key) and OPENAI_AVAILABLE`，
+    即係「一有 OPENAI_API_KEY 就自動開翻譯」。問題係：
+    - 唔知係邊個 key、會燒幾多 credits 都冇主動控制。
+    - 開咗之後如果 OpenAI 回 429（credit 用完），每篇文章都會失敗重試，
+      拖慢成個取數流程，而且 log 會被翻譯錯誤洗版。
+    - 使用者要求「翻譯預設關閉」，由 env 明確控制。
+
+改成咩：
+    - `NEWSFILTER_TRANSLATE_ENABLED`：明確開關。
+      值 `1` / `true` / `yes` / `on` → 開；其他（含未設定）→ 關。
+    - 預設關閉，即係就算 `.env` 有 `OPENAI_API_KEY` 都唔會翻譯，
+      全部回英文原文。
+    - 翻譯失敗（HTTP 429 / 500 / timeout）→ 回英文原文，
+      `translate_news()` 保持 `(title, summary)`、`analyze_news()` 保持
+      `{"score","keywords","sentiment","summary_cn"}` schema，唔會改 response 格式。
+
+日後回遷方法：刪走呢個判斷，或者喺 `.env` 加
+`NEWSFILTER_TRANSLATE_ENABLED=1` 就會開返。
 """
 
 import os
@@ -27,14 +49,29 @@ except ImportError:
     print("⚠️ OpenAI library not installed. Translation will return original text.")
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    """2026-12-05：讀 boolean 類 env 變數（1/true/yes/on = True）"""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 class ChatGPTTranslator:
     """使用ChatGPT進行翻譯和新聞分析"""
-    
+
     def __init__(self):
         self.api_key = os.getenv("OPENAI_API_KEY")
-        self.enabled = bool(self.api_key) and OPENAI_AVAILABLE
+
+        # 2026-12-05：明確開關，預設關閉
+        # （舊行為係「有 API key 就開」，令翻譯默默哋食 credits）
+        self.translate_enabled = _env_flag("NEWSFILTER_TRANSLATE_ENABLED", False)
+
+        self.enabled = (
+            self.translate_enabled and bool(self.api_key) and OPENAI_AVAILABLE
+        )
         self.openai_v1 = OPENAI_V1
-        
+
         if self.enabled:
             if self.openai_v1:
                 # OpenAI v1.0+ API客戶端
@@ -47,7 +84,12 @@ class ChatGPTTranslator:
                 print("✅ ChatGPT Translator initialized (v0.x legacy API)")
         else:
             self.client = None
-            if not OPENAI_AVAILABLE:
+            if not self.translate_enabled:
+                print(
+                    "⚠️ ChatGPT Translator disabled: "
+                    "NEWSFILTER_TRANSLATE_ENABLED not set to 1 (2026-12-05)"
+                )
+            elif not OPENAI_AVAILABLE:
                 print("⚠️ ChatGPT Translator disabled: openai library not installed")
             else:
                 print("⚠️ ChatGPT Translator disabled: OPENAI_API_KEY not set")
@@ -171,6 +213,11 @@ class ChatGPTTranslator:
             
         except Exception as e:
             print(f"⚠️ News translation error: {e}")
+            # 2026-12-05：OpenAI 429（credit 用完）→ 關掉翻譯，之後全部回英文原文，
+            # 避免每篇文章都再撞一次 429。
+            if "429" in str(e) or "insufficient_quota" in str(e):
+                self.enabled = False
+                print("⚠️ OpenAI rate/quota error — translation disabled for this run")
             return title, summary
     
     def analyze_news(self, title: str, content: str) -> Dict[str, Any]:
