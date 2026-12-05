@@ -20,9 +20,24 @@ wheels/
 .installed.cfg
 *.egg
 
+# 2026-12-05：資料庫 / cache / session / cookie 一律唔入 git
 *.db
-
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+cache.db
+*.session
+*.cookie
 cookies.pkl
+*.pkl
+
+# 2026-12-05：.env 一律唔入 git（但保留 .env.example / env.example）
+.env
+.env.*
+!.env.example
+!env.example
 
 # Virtual Environment
 venv/
